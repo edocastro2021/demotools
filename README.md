@@ -35,12 +35,13 @@ The repository may include resources related to:
 
 | Tool | Description | Technology |
 |---|---|---|
-| [Fabric Workspace Recycle Bin Cleaner] | Inspect and permanently delete eligible items from a Microsoft Fabric Workspace recycle bin using REST APIs, with safeguards and dry-run support. | Python, Fabric REST API |
-| [Fabric Delta Small File Inspector] | Inspect Delta tables in an attached Fabric Lakehouse, report file counts and average file sizes, flag potential small-file issues using configurable thresholds, and optionally examine active file sizes. Read-only by default. | PySpark, Delta Lake, Microsoft Fabric |
+| [Fabric Workspace Recycle Bin Cleaner](Fabric_Workspace_Recycle_Bin_Cleaner.ipynb) | Inspect and permanently delete eligible items from a Microsoft Fabric Workspace recycle bin using REST APIs, with safeguards and dry-run support. | Python, Fabric REST API |
+| [Fabric Delta Small File Inspector](Fabric_Delta_Small_File_Inspector.ipynb) | Inspect Delta tables in an attached Fabric Lakehouse, report file counts and average file sizes, flag potential small-file issues using configurable thresholds, and optionally examine active file sizes. Read-only by default. | PySpark, Delta Lake, Microsoft Fabric |
+| [Fabric Workspace and Capacity Inventory](fabricworkspacecapacityinventory) | Inventory tenant Fabric capacities and active workspaces in Azure Cloud Shell, match workspaces to active or suspended capacities, identify unresolved capacity assignments, display a summary table, and export the results to CSV. | Bash, Azure CLI, Fabric REST API, Power BI REST API |
 
 ### Fabric Delta Small File Inspector
 
-Small-file proliferation can increase metadata overhead and reduce scan efficiency, but **file count alone is not proof of a performance issue**. This utility helps prioritize investigation by reporting file statistics without automatically running `OPTIMIZE`, `VACUUM`, or other table-changing operations.
+Small-file proliferation can increase metadata overhead and reduce scan efficiency, but **file count alone is not proof of a performance issue**. This utility helps prioritize investigation by reporting table-level metadata and configurable candidate thresholds.
 
 **Capabilities:**
 
@@ -50,7 +51,7 @@ Small-file proliferation can increase metadata overhead and reduce scan efficien
 - Optionally perform a deeper, potentially expensive inspection of active file sizes.
 - Produce a summary of candidates for further investigation.
 
-**Quick start:** Import the notebook into Microsoft Fabric, attach the target Lakehouse, review the configuration cell, and run the metadata-only scan first. Enable deeper inspection only when needed. Review query performance, partitioning, ingestion patterns, and Fabric's automatic optimization behavior before deciding on table maintenance.
+**Quick start:** Import the notebook into Microsoft Fabric, attach the target Lakehouse, review the configuration cell, and run the metadata-only scan first. Enable deeper inspection only when needed.
 
 **Notebook:** [`Fabric_Delta_Small_File_Inspector.ipynb`](microsoft-fabric/performance/fabric-delta-small-file-inspector/Fabric_Delta_Small_File_Inspector.ipynb)  
 **Documentation:** [`README.md`](microsoft-fabric/performance/fabric-delta-small-file-inspector/README.md)
@@ -81,13 +82,13 @@ Before executing any tool:
 - Exercise additional caution with destructive operations.
 - Test changes before implementing them in production.
 
-**Important:** Some utilities perform administrative actions, including permanent deletion of resources. Always review their impact and ensure that you have the appropriate authorization. Read-only tools can still create computational and storage-listing overhead; use optional deep scans judiciously.
+**Important:** Some utilities perform administrative actions, including permanent deletion of resources. Always review their impact and ensure that you have the appropriate authorization. Read-only tools such as the Delta Small File Inspector should be used as a starting point for investigation, not as an automated performance verdict.
 
 ## Contributions
 
 Contributions, suggestions, issue reports, and improvements are welcome.
 
-If you have an idea for a new utility, discover an issue, or want to improve an existing implementation, feel free to open an issue or submit a pull request.
+If you have an idea for a new utility, discover an issue, want to improve an existing implementation, or submit a pull request.
 
 The objective is to build a practical collection of resources that benefits the broader data engineering community.
 
@@ -107,7 +108,7 @@ Key resources:
 
 The code and examples in this repository are provided for educational, demonstration, and reference purposes.
 
-Although the tools are designed with reusability and operational considerations in mind, they may require adjustments for specific environments, configurations, permissions, and platform versions.
+Although the tools are designed with reusability and operational considerations in mind, they may require adjustments for specific environments, configurations, permissions, and platform versions. The author makes no guarantees about compatibility, performance, accuracy, or suitability for any particular use case.
 
 Always review, validate, and test the code before deploying it in production.
 
