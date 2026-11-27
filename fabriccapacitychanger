@@ -1,0 +1,629 @@
+#!/bin/bash
+
+# ==========================================================
+# MICROSOFT FABRIC - WORKSPACE CAPACITY MIGRATION
+# ==========================================================
+#
+# Description:
+#   - Request source and target capacity names
+#   - Optionally select a specific workspace
+#   - Migrate one or all workspaces between capacities
+#   - Support suspended source capacities
+#   - Normalize GUIDs to avoid case-sensitive comparisons
+#   - Validate source and target capacity information
+#   - Display a migration preview
+#   - Require explicit user confirmation
+#   - Execute workspace migrations sequentially
+#   - Verify each capacity assignment
+#   - Export migration results to CSV
+#
+# Environment: Azure Cloud Shell (Bash)
+# Requirements: Azure CLI, curl, jq
+#
+# ==========================================================
+
+set -euo pipefail
+
+# ----------------------------------------------------------
+# 1. Interactive configuration
+# ----------------------------------------------------------
+
+echo "=========================================================="
+echo "MICROSOFT FABRIC - WORKSPACE CAPACITY MIGRATION"
+echo "=========================================================="
+echo ""
+
+while true; do
+    read -r -p "Enter SOURCE capacity name: " SOURCE_CAPACITY
+
+    if [ -n "$SOURCE_CAPACITY" ]; then
+        break
+    fi
+
+    echo "ERROR: Source capacity name is required."
+done
+
+while true; do
+    read -r -p "Enter TARGET capacity name: " TARGET_CAPACITY
+
+    if [ -z "$TARGET_CAPACITY" ]; then
+        echo "ERROR: Target capacity name is required."
+    elif [ "${SOURCE_CAPACITY,,}" = "${TARGET_CAPACITY,,}" ]; then
+        echo "ERROR: Source and target capacities must be different."
+    else
+        break
+    fi
+done
+
+echo ""
+echo "Workspace selection:"
+echo "  - Enter a workspace name to migrate a single workspace."
+echo "  - Press Enter to migrate ALL workspaces from the source capacity."
+echo ""
+
+read -r -p "Enter workspace name (optional): " WORKSPACE_NAME
+
+if [ -z "$WORKSPACE_NAME" ]; then
+    MIGRATION_MODE="ALL"
+else
+    MIGRATION_MODE="SINGLE"
+fi
+
+echo ""
+echo "=========================================================="
+echo "MIGRATION CONFIGURATION"
+echo "=========================================================="
+echo "Source capacity : $SOURCE_CAPACITY"
+echo "Target capacity : $TARGET_CAPACITY"
+echo "Migration mode  : $MIGRATION_MODE"
+
+if [ "$MIGRATION_MODE" = "SINGLE" ]; then
+    echo "Workspace       : $WORKSPACE_NAME"
+else
+    echo "Workspace       : ALL WORKSPACES"
+fi
+
+echo "=========================================================="
+
+# ----------------------------------------------------------
+# 2. Validate required commands
+# ----------------------------------------------------------
+
+for CMD in az curl jq; do
+    if ! command -v "$CMD" >/dev/null 2>&1; then
+        echo "ERROR: Required command not found: $CMD"
+        exit 1
+    fi
+done
+
+# ----------------------------------------------------------
+# 3. Authentication
+# ----------------------------------------------------------
+
+echo ""
+echo "Authenticating with Microsoft Fabric..."
+
+TOKEN_FABRIC=$(az account get-access-token \
+    --resource https://api.fabric.microsoft.com \
+    --query accessToken -o tsv)
+
+TOKEN_POWERBI=$(az account get-access-token \
+    --resource https://analysis.windows.net/powerbi/api \
+    --query accessToken -o tsv)
+
+# ----------------------------------------------------------
+# 4. Retrieve tenant capacities
+# ----------------------------------------------------------
+
+echo "Retrieving tenant capacities..."
+
+CAPACITIES=$(curl -fsS \
+    -H "Authorization: Bearer $TOKEN_POWERBI" \
+    "https://api.powerbi.com/v1.0/myorg/admin/capacities")
+
+SOURCE_MATCHES=$(echo "$CAPACITIES" | jq -c \
+    --arg name "$SOURCE_CAPACITY" '
+    [
+        .value[]
+        | select(
+            (.displayName | ascii_downcase)
+            == ($name | ascii_downcase)
+        )
+    ]')
+
+TARGET_MATCHES=$(echo "$CAPACITIES" | jq -c \
+    --arg name "$TARGET_CAPACITY" '
+    [
+        .value[]
+        | select(
+            (.displayName | ascii_downcase)
+            == ($name | ascii_downcase)
+        )
+    ]')
+
+if [ "$(echo "$SOURCE_MATCHES" | jq 'length')" -ne 1 ]; then
+    echo "ERROR: Source capacity was not found uniquely."
+    exit 1
+fi
+
+if [ "$(echo "$TARGET_MATCHES" | jq 'length')" -ne 1 ]; then
+    echo "ERROR: Target capacity was not found uniquely."
+    exit 1
+fi
+
+SOURCE_INFO=$(echo "$SOURCE_MATCHES" | jq '.[0]')
+TARGET_INFO=$(echo "$TARGET_MATCHES" | jq '.[0]')
+
+# Normalize capacity IDs to lowercase.
+SOURCE_ID=$(echo "$SOURCE_INFO" | jq -r '.id | ascii_downcase')
+TARGET_ID=$(echo "$TARGET_INFO" | jq -r '.id | ascii_downcase')
+
+SOURCE_STATE=$(echo "$SOURCE_INFO" | jq -r '.state')
+TARGET_STATE=$(echo "$TARGET_INFO" | jq -r '.state')
+
+SOURCE_SKU=$(echo "$SOURCE_INFO" | jq -r '.sku')
+TARGET_SKU=$(echo "$TARGET_INFO" | jq -r '.sku')
+
+SOURCE_REGION=$(echo "$SOURCE_INFO" | jq -r '.region')
+TARGET_REGION=$(echo "$TARGET_INFO" | jq -r '.region')
+
+# ----------------------------------------------------------
+# 5. Validate capacities
+# ----------------------------------------------------------
+
+echo ""
+echo "Validating capacity configuration..."
+
+if [ "$SOURCE_ID" = "$TARGET_ID" ]; then
+    echo "ERROR: Source and target capacities are identical."
+    exit 1
+fi
+
+if [[ ! "$SOURCE_SKU" =~ ^F[0-9]+$ ]]; then
+    echo "ERROR: Source capacity is not a Fabric F-SKU."
+    exit 1
+fi
+
+if [[ ! "$TARGET_SKU" =~ ^F[0-9]+$ ]]; then
+    echo "ERROR: Target capacity is not a Fabric F-SKU."
+    exit 1
+fi
+
+if [ "$TARGET_STATE" != "Active" ]; then
+    echo "ERROR: Target capacity must be active."
+    echo "Current state: $TARGET_STATE"
+    exit 1
+fi
+
+# Active and suspended source capacities are supported.
+if [ "$SOURCE_STATE" != "Active" ] && \
+   [ "$SOURCE_STATE" != "Suspended" ] && \
+   [ "$SOURCE_STATE" != "Inactive" ]; then
+
+    echo "ERROR: Source capacity is not in a supported state."
+    echo "Current state: $SOURCE_STATE"
+    exit 1
+fi
+
+# Require matching regions for this migration workflow.
+if [ "${SOURCE_REGION,,}" != "${TARGET_REGION,,}" ]; then
+    echo "ERROR: Source and target regions are different."
+    echo "Source region: $SOURCE_REGION"
+    echo "Target region: $TARGET_REGION"
+    exit 1
+fi
+
+echo "Capacity validation completed."
+
+# ----------------------------------------------------------
+# 6. Retrieve all active tenant workspaces
+# ----------------------------------------------------------
+
+echo ""
+echo "Retrieving tenant workspaces..."
+
+WORKSPACES='[]'
+
+URL="https://api.fabric.microsoft.com/v1/admin/workspaces?state=Active"
+
+while [ -n "$URL" ]; do
+
+    RESPONSE=$(curl -fsS \
+        -H "Authorization: Bearer $TOKEN_FABRIC" \
+        "$URL")
+
+    CURRENT_PAGE=$(jq -c '.workspaces // []' <<< "$RESPONSE")
+
+    WORKSPACES=$(jq -cn \
+        --argjson previous "$WORKSPACES" \
+        --argjson current "$CURRENT_PAGE" \
+        '$previous + $current')
+
+    URL=$(jq -r '.continuationUri // empty' <<< "$RESPONSE")
+
+done
+
+echo "Workspace inventory retrieved."
+
+# ----------------------------------------------------------
+# 7. Select workspaces assigned to source capacity
+# ----------------------------------------------------------
+
+echo ""
+echo "Selecting workspaces for migration..."
+
+if [ "$MIGRATION_MODE" = "ALL" ]; then
+
+    SELECTED_WORKSPACES=$(echo "$WORKSPACES" | jq -c \
+        --arg source "$SOURCE_ID" '
+        [
+            .[]
+            | select(
+                ((.capacityId // "") | ascii_downcase) == $source
+            )
+        ]
+        | sort_by(.name)
+    ')
+
+else
+
+    SELECTED_WORKSPACES=$(echo "$WORKSPACES" | jq -c \
+        --arg source "$SOURCE_ID" \
+        --arg name "$WORKSPACE_NAME" '
+        [
+            .[]
+            | select(
+                ((.capacityId // "") | ascii_downcase) == $source
+                and .name == $name
+            )
+        ]
+    ')
+
+fi
+
+TOTAL_SELECTED=$(echo "$SELECTED_WORKSPACES" | jq 'length')
+
+if [ "$TOTAL_SELECTED" -eq 0 ]; then
+    echo ""
+    echo "No matching workspaces found."
+    echo "No changes were made."
+    exit 0
+fi
+
+# ----------------------------------------------------------
+# 8. Display migration preview
+# ----------------------------------------------------------
+
+echo ""
+echo "=========================================================="
+echo "MIGRATION PREVIEW"
+echo "=========================================================="
+
+echo ""
+echo "SOURCE CAPACITY"
+echo "Name     : $SOURCE_CAPACITY"
+echo "ID       : $SOURCE_ID"
+echo "SKU      : $SOURCE_SKU"
+echo "State    : $SOURCE_STATE"
+echo "Region   : $SOURCE_REGION"
+
+echo ""
+echo "TARGET CAPACITY"
+echo "Name     : $TARGET_CAPACITY"
+echo "ID       : $TARGET_ID"
+echo "SKU      : $TARGET_SKU"
+echo "State    : $TARGET_STATE"
+echo "Region   : $TARGET_REGION"
+
+echo ""
+echo "MIGRATION DETAILS"
+echo "Mode             : $MIGRATION_MODE"
+echo "Total workspaces : $TOTAL_SELECTED"
+
+echo ""
+echo "WORKSPACES TO MIGRATE"
+echo "----------------------------------------------------------"
+
+echo "$SELECTED_WORKSPACES" | jq -r '
+    (
+        ["WORKSPACE NAME","WORKSPACE ID"]
+        | @tsv
+    ),
+    (
+        .[]
+        | [.name, .id]
+        | @tsv
+    )
+' | column -t -s $'\t'
+
+echo ""
+echo "=========================================================="
+
+# ----------------------------------------------------------
+# 9. Require explicit confirmation
+# ----------------------------------------------------------
+
+echo ""
+echo "WARNING: This operation will change workspace capacity assignments."
+echo ""
+echo "Source capacity : $SOURCE_CAPACITY"
+echo "Target capacity : $TARGET_CAPACITY"
+echo "Workspaces      : $TOTAL_SELECTED"
+echo ""
+
+CONFIRM_TEXT="MIGRATE $TOTAL_SELECTED"
+
+echo "To confirm the migration, type exactly:"
+echo "$CONFIRM_TEXT"
+echo ""
+
+read -r -p "Confirmation: " CONFIRMATION
+
+if [ "$CONFIRMATION" != "$CONFIRM_TEXT" ]; then
+    echo ""
+    echo "Migration cancelled."
+    echo "No changes were made."
+    exit 0
+fi
+
+# ----------------------------------------------------------
+# 10. Initialize migration results
+# ----------------------------------------------------------
+
+SUCCESS_COUNT=0
+FAILED_COUNT=0
+PENDING_COUNT=0
+SKIPPED_COUNT=0
+
+MIGRATION_RESULTS='[]'
+
+REQUEST_BODY=$(jq -cn \
+    --arg capacityId "$TARGET_ID" \
+    '{capacityId: $capacityId}')
+
+RESPONSE_FILE=$(mktemp)
+
+trap 'rm -f "$RESPONSE_FILE"' EXIT
+
+# ----------------------------------------------------------
+# 11. Execute workspace migrations sequentially
+# ----------------------------------------------------------
+
+echo ""
+echo "=========================================================="
+echo "STARTING WORKSPACE MIGRATION"
+echo "=========================================================="
+
+for ((INDEX=0; INDEX<TOTAL_SELECTED; INDEX++)); do
+
+    WORKSPACE=$(echo "$SELECTED_WORKSPACES" | jq -c ".[$INDEX]")
+
+    WS_ID=$(echo "$WORKSPACE" | jq -r '.id')
+    WS_NAME=$(echo "$WORKSPACE" | jq -r '.name')
+
+    echo ""
+    echo "----------------------------------------------------------"
+    echo "Processing workspace $((INDEX + 1))/$TOTAL_SELECTED"
+    echo "Workspace: $WS_NAME"
+    echo "----------------------------------------------------------"
+
+    STATUS="FAILED"
+
+    # Revalidate current workspace assignment.
+    if ! CURRENT_INFO=$(curl -fsS \
+        -H "Authorization: Bearer $TOKEN_FABRIC" \
+        "https://api.fabric.microsoft.com/v1/workspaces/$WS_ID"); then
+
+        echo "FAILED: Unable to retrieve workspace information."
+
+    else
+
+        # Normalize the current capacity ID.
+        CURRENT_ID=$(echo "$CURRENT_INFO" | jq -r \
+            '(.capacityId // "") | ascii_downcase')
+
+        if [ "$CURRENT_ID" != "$SOURCE_ID" ]; then
+
+            echo "SKIPPED: Workspace is no longer assigned to source capacity."
+            STATUS="SKIPPED"
+
+        else
+
+            # Submit capacity reassignment request.
+            HTTP_STATUS=$(curl -sS \
+                -o "$RESPONSE_FILE" \
+                -w "%{http_code}" \
+                -X POST \
+                "https://api.fabric.microsoft.com/v1/workspaces/$WS_ID/assignToCapacity" \
+                -H "Authorization: Bearer $TOKEN_FABRIC" \
+                -H "Content-Type: application/json" \
+                -d "$REQUEST_BODY") || HTTP_STATUS="000"
+
+            if [ "$HTTP_STATUS" != "202" ]; then
+
+                echo "FAILED: Assignment request rejected."
+                echo "HTTP status: $HTTP_STATUS"
+
+                jq . "$RESPONSE_FILE" 2>/dev/null || true
+
+            else
+
+                echo "Assignment accepted. Verifying completion..."
+
+                STATUS="PENDING"
+
+                # Poll until the assignment completes or fails.
+                for ATTEMPT in {1..12}; do
+
+                    sleep 5
+
+                    if ! VERIFY_INFO=$(curl -fsS \
+                        -H "Authorization: Bearer $TOKEN_FABRIC" \
+                        "https://api.fabric.microsoft.com/v1/workspaces/$WS_ID"); then
+
+                        echo "Verification request failed. Retrying..."
+                        continue
+                    fi
+
+                    # Normalize the returned capacity ID.
+                    NEW_CAPACITY_ID=$(echo "$VERIFY_INFO" | jq -r \
+                        '(.capacityId // "") | ascii_downcase')
+
+                    PROGRESS=$(echo "$VERIFY_INFO" | jq -r \
+                        '.capacityAssignmentProgress // "Unknown"')
+
+                    if [ "$NEW_CAPACITY_ID" = "$TARGET_ID" ] && \
+                       [ "$PROGRESS" = "Completed" ]; then
+
+                        STATUS="SUCCESS"
+                        break
+                    fi
+
+                    if [ "$PROGRESS" = "Failed" ]; then
+                        STATUS="FAILED"
+                        break
+                    fi
+
+                    echo "Waiting for completion ($ATTEMPT/12)..."
+
+                done
+
+            fi
+
+        fi
+
+    fi
+
+    # Update migration counters.
+    case "$STATUS" in
+
+        SUCCESS)
+            echo "SUCCESS: Workspace migrated successfully."
+            ((SUCCESS_COUNT+=1))
+            ;;
+
+        FAILED)
+            echo "FAILED: Workspace migration failed."
+            ((FAILED_COUNT+=1))
+            ;;
+
+        PENDING)
+            echo "PENDING: Assignment requires additional verification."
+            ((PENDING_COUNT+=1))
+            ;;
+
+        SKIPPED)
+            echo "SKIPPED: Workspace was not modified."
+            ((SKIPPED_COUNT+=1))
+            ;;
+
+    esac
+
+    # Record migration result.
+    MIGRATION_RESULTS=$(jq -cn \
+        --argjson previous "$MIGRATION_RESULTS" \
+        --arg name "$WS_NAME" \
+        --arg id "$WS_ID" \
+        --arg source "$SOURCE_CAPACITY" \
+        --arg target "$TARGET_CAPACITY" \
+        --arg status "$STATUS" '
+        $previous + [{
+            Workspace: $name,
+            WorkspaceId: $id,
+            SourceCapacity: $source,
+            TargetCapacity: $target,
+            Status: $status
+        }]
+    ')
+
+done
+
+# ----------------------------------------------------------
+# 12. Export migration results to CSV
+# ----------------------------------------------------------
+
+OUTPUT_FILE="Fabric-Capacity-Migration-Results.csv"
+
+echo "$MIGRATION_RESULTS" | jq -r '
+    (
+        [
+            "Workspace",
+            "WorkspaceId",
+            "SourceCapacity",
+            "TargetCapacity",
+            "Status"
+        ]
+        | @csv
+    ),
+    (
+        .[]
+        | [
+            .Workspace,
+            .WorkspaceId,
+            .SourceCapacity,
+            .TargetCapacity,
+            .Status
+        ]
+        | @csv
+    )
+' > "$OUTPUT_FILE"
+
+# ----------------------------------------------------------
+# 13. Display migration summary
+# ----------------------------------------------------------
+
+echo ""
+echo "=========================================================="
+echo "MICROSOFT FABRIC CAPACITY MIGRATION SUMMARY"
+echo "=========================================================="
+
+echo ""
+echo "Source capacity     : $SOURCE_CAPACITY"
+echo "Target capacity     : $TARGET_CAPACITY"
+echo "Migration mode      : $MIGRATION_MODE"
+
+echo ""
+echo "Total workspaces    : $TOTAL_SELECTED"
+echo "Successful          : $SUCCESS_COUNT"
+echo "Failed              : $FAILED_COUNT"
+echo "Pending             : $PENDING_COUNT"
+echo "Skipped             : $SKIPPED_COUNT"
+
+echo ""
+echo "MIGRATION RESULTS"
+echo "----------------------------------------------------------"
+
+echo "$MIGRATION_RESULTS" | jq -r '
+    (
+        ["WORKSPACE","STATUS"]
+        | @tsv
+    ),
+    (
+        .[]
+        | [.Workspace,.Status]
+        | @tsv
+    )
+' | column -t -s $'\t'
+
+echo ""
+echo "CSV export: $OUTPUT_FILE"
+echo "=========================================================="
+
+# ----------------------------------------------------------
+# 14. Final status
+# ----------------------------------------------------------
+
+if [ "$FAILED_COUNT" -gt 0 ] || \
+   [ "$PENDING_COUNT" -gt 0 ] || \
+   [ "$SKIPPED_COUNT" -gt 0 ]; then
+
+    echo ""
+    echo "WARNING: Migration completed with exceptions."
+    echo "Review the CSV report before proceeding."
+
+else
+
+    echo ""
+    echo "SUCCESS: All selected workspaces migrated successfully."
+
+fi
