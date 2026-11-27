@@ -38,6 +38,7 @@ The repository may include resources related to:
 | [Fabric Workspace Recycle Bin Cleaner](Fabric_Workspace_Recycle_Bin_Cleaner.ipynb) | Inspect and permanently delete eligible items from a Microsoft Fabric Workspace recycle bin using REST APIs, with safeguards and dry-run support. | Python, Fabric REST API |
 | [Fabric Delta Small File Inspector](Fabric_Delta_Small_File_Inspector.ipynb) | Inspect Delta tables in an attached Fabric Lakehouse, report file counts and average file sizes, flag potential small-file issues using configurable thresholds, and optionally examine active file sizes. Read-only by default. | PySpark, Delta Lake, Microsoft Fabric |
 | [Fabric Workspace and Capacity Inventory](fabricworkspacecapacityinventory) | Inventory tenant Fabric capacities and active workspaces in Azure Cloud Shell, match workspaces to active or suspended capacities, identify unresolved capacity assignments, display a summary table, and export the results to CSV. | Bash, Azure CLI, Fabric REST API, Power BI REST API |
+| [Fabric Capacity Changer](fabriccapacitychanger) | Migrate one or all active workspaces between Microsoft Fabric capacities. Supports suspended source capacities, validates capacity names and regions, previews the migration, requires explicit confirmation, verifies assignments, and exports results to CSV. | Bash, Azure CLI, Fabric REST API, Power BI REST API |
 
 ### Fabric Delta Small File Inspector
 
