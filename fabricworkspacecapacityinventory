@@ -1,0 +1,287 @@
+#!/bin/bash
+
+# ==========================================================
+# MICROSOFT FABRIC WORKSPACE AND CAPACITY INVENTORY
+# ==========================================================
+# Description:
+#   - Retrieve all Fabric capacities across the tenant
+#   - Include active and suspended capacities
+#   - Retrieve all active workspaces
+#   - Match workspaces with their assigned capacities
+#   - Identify capacities that cannot be resolved
+#   - Display results in a formatted table
+#   - Export results to CSV
+#
+# Environment: Azure Cloud Shell (Bash)
+# Required permissions: Fabric Administrator
+# ==========================================================
+
+set -euo pipefail
+
+# ----------------------------------------------------------
+# 1. Acquire access tokens
+# ----------------------------------------------------------
+
+echo "Acquiring Microsoft Fabric and Power BI access tokens..."
+
+TOKEN_FABRIC=$(az account get-access-token \
+  --resource https://api.fabric.microsoft.com \
+  --query accessToken -o tsv)
+
+TOKEN_POWERBI=$(az account get-access-token \
+  --resource https://analysis.windows.net/powerbi/api \
+  --query accessToken -o tsv)
+
+
+# ----------------------------------------------------------
+# 2. Retrieve all tenant capacities
+# ----------------------------------------------------------
+
+echo "Retrieving tenant capacities..."
+
+CAPACIDADES=$(curl -fsS \
+  -H "Authorization: Bearer $TOKEN_POWERBI" \
+  "https://api.powerbi.com/v1.0/myorg/admin/capacities")
+
+echo ""
+echo "Available Fabric capacities:"
+echo ""
+
+echo "$CAPACIDADES" | jq -r '
+  (["CAPACITY NAME","SKU","STATE"] | @tsv),
+  (
+    .value[]
+    | select((.sku // "") | test("^F[0-9]+$"))
+    | [.displayName, .sku, .state]
+    | @tsv
+  )
+' | column -t -s $'\t'
+
+
+# ----------------------------------------------------------
+# 3. Retrieve all active workspaces
+# ----------------------------------------------------------
+
+echo ""
+echo "Retrieving tenant workspaces..."
+
+WORKSPACES='[]'
+
+URL="https://api.fabric.microsoft.com/v1/admin/workspaces?state=Active"
+
+while [ -n "$URL" ]; do
+
+    RESPONSE=$(curl -fsS \
+      -H "Authorization: Bearer $TOKEN_FABRIC" \
+      "$URL")
+
+    WORKSPACES=$(jq -cn \
+      --argjson previous "$WORKSPACES" \
+      --argjson current "$(jq '.workspaces // []' <<< "$RESPONSE")" \
+      '$previous + $current')
+
+    URL=$(jq -r '.continuationUri // empty' <<< "$RESPONSE")
+
+done
+
+
+# ----------------------------------------------------------
+# 4. Match workspaces with Fabric capacities
+# ----------------------------------------------------------
+
+echo "Matching workspaces with assigned capacities..."
+
+RESULTS=$(jq -cn \
+  --argjson workspaces "$WORKSPACES" \
+  --argjson capacities "$CAPACIDADES" '
+
+  [
+    $workspaces[]
+
+    | select(.capacityId != null and .capacityId != "")
+
+    | . as $workspace
+
+    | (
+        [
+          $capacities.value[]
+          | select(.id == $workspace.capacityId)
+        ]
+        | first
+      ) as $capacity
+
+    | select(
+        $capacity == null
+        or (($capacity.sku // "") | test("^F[0-9]+$"))
+      )
+
+    | {
+        Workspace: $workspace.name,
+        Capacity: ($capacity.displayName // "UNRESOLVED"),
+        SKU: ($capacity.sku // "UNKNOWN"),
+        State: ($capacity.state // "UNKNOWN"),
+        WorkspaceId: $workspace.id,
+        CapacityId: $workspace.capacityId
+      }
+  ]
+
+  | sort_by(.Capacity, .Workspace)
+
+')
+
+
+# ----------------------------------------------------------
+# 5. Display workspace and capacity inventory
+# ----------------------------------------------------------
+
+echo ""
+echo "=========================================================="
+echo "MICROSOFT FABRIC WORKSPACE AND CAPACITY INVENTORY"
+echo "=========================================================="
+echo ""
+
+echo "$RESULTS" | jq -r '
+
+  (
+    ["WORKSPACE","CAPACITY","SKU","STATE"]
+    | @tsv
+  ),
+
+  (
+    .[]
+    | [
+        .Workspace,
+        .Capacity,
+        .SKU,
+        .State
+      ]
+    | @tsv
+  )
+
+' | column -t -s $'\t'
+
+
+# ----------------------------------------------------------
+# 6. Export inventory to CSV
+# ----------------------------------------------------------
+
+OUTPUT_FILE="Fabric-Workspace-Capacity-Inventory.csv"
+
+echo "$RESULTS" | jq -r '
+
+  (
+    [
+      "Workspace",
+      "Capacity",
+      "SKU",
+      "State",
+      "WorkspaceId",
+      "CapacityId"
+    ]
+    | @csv
+  ),
+
+  (
+    .[]
+    | [
+        .Workspace,
+        .Capacity,
+        .SKU,
+        .State,
+        .WorkspaceId,
+        .CapacityId
+      ]
+    | @csv
+  )
+
+' > "$OUTPUT_FILE"
+
+
+# ----------------------------------------------------------
+# 7. Generate inventory summary
+# ----------------------------------------------------------
+
+TOTAL_WORKSPACES=$(echo "$RESULTS" | jq 'length')
+
+ACTIVE_WORKSPACES=$(echo "$RESULTS" | jq '
+  [
+    .[]
+    | select(.State == "Active")
+  ]
+  | length
+')
+
+SUSPENDED_WORKSPACES=$(echo "$RESULTS" | jq '
+  [
+    .[]
+    | select(
+        .State == "Suspended"
+        or .State == "Inactive"
+      )
+  ]
+  | length
+')
+
+UNRESOLVED_WORKSPACES=$(echo "$RESULTS" | jq '
+  [
+    .[]
+    | select(.Capacity == "UNRESOLVED")
+  ]
+  | length
+')
+
+TOTAL_CAPACITIES=$(echo "$CAPACIDADES" | jq '
+  [
+    .value[]
+    | select((.sku // "") | test("^F[0-9]+$"))
+  ]
+  | length
+')
+
+ACTIVE_CAPACITIES=$(echo "$CAPACIDADES" | jq '
+  [
+    .value[]
+    | select(
+        ((.sku // "") | test("^F[0-9]+$"))
+        and .state == "Active"
+      )
+  ]
+  | length
+')
+
+SUSPENDED_CAPACITIES=$(echo "$CAPACIDADES" | jq '
+  [
+    .value[]
+    | select(
+        ((.sku // "") | test("^F[0-9]+$"))
+        and (
+          .state == "Suspended"
+          or .state == "Inactive"
+        )
+      )
+  ]
+  | length
+')
+
+
+# ----------------------------------------------------------
+# 8. Display final summary
+# ----------------------------------------------------------
+
+echo ""
+echo "=========================================================="
+echo "MICROSOFT FABRIC INVENTORY SUMMARY"
+echo "=========================================================="
+
+echo "Total Fabric capacities       : $TOTAL_CAPACITIES"
+echo "Active capacities             : $ACTIVE_CAPACITIES"
+echo "Suspended capacities          : $SUSPENDED_CAPACITIES"
+echo ""
+echo "Total assigned workspaces     : $TOTAL_WORKSPACES"
+echo "Workspaces on active capacity : $ACTIVE_WORKSPACES"
+echo "Workspaces on suspended       : $SUSPENDED_WORKSPACES"
+echo "Workspaces with unknown state : $UNRESOLVED_WORKSPACES"
+
+echo ""
+echo "CSV export completed: $OUTPUT_FILE"
+echo "=========================================================="
